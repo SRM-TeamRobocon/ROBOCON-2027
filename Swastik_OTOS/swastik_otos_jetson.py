@@ -41,11 +41,13 @@ from std_msgs.msg import Bool, Float32MultiArray
 # ===================== CONFIG =====================
 # "X"    -> 4 omni wheels at corners [FL, FR, RL, RR] (45 deg)
 # "PLUS" -> orthogonal Swastik [F, L, B, R] (0, 90, 180, 270 deg)
-DRIVE_LAYOUT = "X"
+DRIVE_LAYOUT = "PLUS"
 WHEEL_SIGNS = [1.0, 1.0, 1.0, 1.0]
 
-MAX_RPM = 180.0       # Teensy clamps at 250
-ROT_GAIN = 0.7
+MAX_RPM = 150.0       # Capped ~60% speed (Teensy clamps at 250)
+ROT_GAIN = 0.5
+YAW_HOLD_KP = -0.05  # BNO055 heading-hold gain (negative because +wz rotates CW on this bot)
+YAW_HOLD_MAX = 0.20   # Max heading-hold rotational correction
 
 # Controller axes (change AXIS_RX to 3 if right stick X doesn't rotate)
 AXIS_LX = 0           # Left stick X  (strafe)
@@ -53,12 +55,25 @@ AXIS_LY = 1           # Left stick Y  (forward/back)
 AXIS_RX = 2           # Right stick X (rotate)
 STRAFE_SIGN = 1.0
 FORWARD_SIGN = 1.0
-ROT_SIGN = 1.0
+ROT_SIGN = -1.0
 DEADZONE = 0.08
 BTN_RESET = 8         # Share / Create button
+BTN_CROSS = 0         # Cross button: toggle 1.0 m straight auto-drive
+
+# Auto-drive settings (triggered by Cross button)
+AUTO_DISTANCE_M = 4.0
+AUTO_SPEED_RPM = 30.0
+AUTO_MIN_RPM = 30.0
+AUTO_DECEL_M = 0.25
+AUTO_DEADLINE_S = 25.0
 
 MAP_HALF_SPAN_M = 1.5
 ROBOT_SIZE_M = 0.22
+GRAPH_YAW_OFFSET_DEG = 90.0  # Visual alignment only; does not change OTOS pose or motor commands.
+# Residual graph-center correction in body axes; these are extra corrections, not the Teensy mounting offset.
+# Positive forward/left shifts the plotted center in that direction, rotated by current heading.
+GRAPH_CENTER_CORRECTION_FORWARD_M = 0.0
+GRAPH_CENTER_CORRECTION_LEFT_M = 0.0
 # ==================================================
 
 
@@ -86,7 +101,15 @@ class SwastikNode(Node):
         self.last_joy = None
         self.last_joy_t = 0.0
         self.last_btn = 0
+        self.last_cross = 0
         self.joy_printed = False
+        self.locked_yaw = None
+
+        self.auto_active = False
+        self.auto_start_x = 0.0
+        self.auto_start_y = 0.0
+        self.auto_start_yaw = 0.0
+        self.auto_started_at = 0.0
 
         self.x = 0.0
         self.y = 0.0
@@ -117,6 +140,11 @@ class SwastikNode(Node):
             self.reset_origin()
         self.last_btn = btn
 
+        cross = msg.buttons[BTN_CROSS] if BTN_CROSS < len(msg.buttons) else 0
+        if cross == 1 and self.last_cross == 0:
+            self.toggle_auto_drive()
+        self.last_cross = cross
+
         self.last_joy = msg
         self.last_joy_t = time.monotonic()
 
@@ -126,25 +154,56 @@ class SwastikNode(Node):
         x, y, byaw, oyaw, o_ok, b_ok = (float(v) for v in msg.data[:6])
         if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(byaw) and math.isfinite(oyaw)):
             return
+        # Rotate OTOS pose into the graph frame: observed forward travel is -OTOS X,
+        # while the graph marker faces +Y at the configured +90 degree heading.
+        graph_x, graph_y = y, -x
+
+        # Apply residual center correction in robot body axes, rotated into graph axes.
+        graph_yaw = math.radians(wrap180(byaw + GRAPH_YAW_OFFSET_DEG))
+        forward_correction = GRAPH_CENTER_CORRECTION_FORWARD_M
+        left_correction = GRAPH_CENTER_CORRECTION_LEFT_M
+        graph_x += forward_correction * math.cos(graph_yaw) - left_correction * math.sin(graph_yaw)
+        graph_y += forward_correction * math.sin(graph_yaw) + left_correction * math.cos(graph_yaw)
         with self.lock:
-            self.x = x
-            self.y = y
+            self.x = graph_x
+            self.y = graph_y
             self.bno_yaw = byaw
             self.otos_yaw = oyaw
             self.otos_ok = o_ok > 0.5
             self.bno_ok = b_ok > 0.5
             self.last_state_t = time.monotonic()
-            if not self.trail_x or math.hypot(x - self.trail_x[-1], y - self.trail_y[-1]) >= 0.003:
-                self.trail_x.append(x)
-                self.trail_y.append(y)
+            if not self.trail_x or math.hypot(graph_x - self.trail_x[-1], graph_y - self.trail_y[-1]) >= 0.003:
+                self.trail_x.append(graph_x)
+                self.trail_y.append(graph_y)
 
     def reset_origin(self):
         self.reset_pub.publish(Bool(data=True))
         with self.lock:
             self.x = self.y = self.bno_yaw = self.otos_yaw = 0.0
+            self.locked_yaw = None
+            self.auto_active = False
             self.trail_x.clear()
             self.trail_y.clear()
         self.get_logger().info("Origin reset to (0, 0, 0)")
+
+    def toggle_auto_drive(self):
+        if self.auto_active:
+            self.auto_active = False
+            self.publish_rpms([0.0, 0.0, 0.0, 0.0])
+            self.get_logger().info("Auto-drive STOPPED (Cross pressed)")
+            return
+        with self.lock:
+            fresh = self.otos_ok and self.bno_ok and self.last_state_t > 0.0 and (time.monotonic() - self.last_state_t) < 0.6
+            sx, sy, syaw = self.x, self.y, self.bno_yaw
+        if not fresh:
+            self.get_logger().warn("Auto-drive blocked: no fresh OTOS/BNO state")
+            return
+        self.auto_start_x = sx
+        self.auto_start_y = sy
+        self.auto_start_yaw = syaw
+        self.auto_started_at = time.monotonic()
+        self.auto_active = True
+        self.get_logger().info(f"Auto-drive START: {AUTO_DISTANCE_M:.2f} m forward")
 
     def clear_trail(self):
         with self.lock:
@@ -155,15 +214,66 @@ class SwastikNode(Node):
         self.rpm_pub.publish(Float32MultiArray(data=[float(v) for v in rpms]))
 
     def tick(self):
+        now = time.monotonic()
         msg = self.last_joy
-        if msg is None or (time.monotonic() - self.last_joy_t) > 0.5:
+        if msg is None or (now - self.last_joy_t) > 0.5:
+            self.locked_yaw = None
+            self.auto_active = False
             self.publish_rpms([0.0, 0.0, 0.0, 0.0])
             return
 
         ax = lambda i: msg.axes[i] if 0 <= i < len(msg.axes) else 0.0
-        vx = deadzone(ax(AXIS_LY), DEADZONE) * FORWARD_SIGN
-        vy = deadzone(ax(AXIS_LX), DEADZONE) * STRAFE_SIGN
+        vx = deadzone(ax(AXIS_LX), DEADZONE) * FORWARD_SIGN
+        vy = deadzone(ax(AXIS_LY), DEADZONE) * STRAFE_SIGN
         wz = deadzone(ax(AXIS_RX), DEADZONE) * ROT_SIGN * ROT_GAIN
+
+        # Any stick input cancels auto-drive and returns control to joystick
+        if self.auto_active and (abs(vx) > 0.001 or abs(vy) > 0.001 or abs(wz) > 0.001):
+            self.auto_active = False
+            self.get_logger().info("Auto-drive cancelled by stick input")
+
+        if self.auto_active:
+            with self.lock:
+                fresh = self.otos_ok and self.bno_ok and self.last_state_t > 0.0 and (now - self.last_state_t) < 0.6
+                cx, cy, cyaw = self.x, self.y, self.bno_yaw
+            if not fresh:
+                self.auto_active = False
+                self.publish_rpms([0.0, 0.0, 0.0, 0.0])
+                self.get_logger().warn("Auto-drive STOPPED: stale OTOS/BNO state")
+                return
+            if (now - self.auto_started_at) > AUTO_DEADLINE_S:
+                self.auto_active = False
+                self.publish_rpms([0.0, 0.0, 0.0, 0.0])
+                self.get_logger().warn("Auto-drive STOPPED: deadline reached")
+                return
+            dist = math.hypot(cx - self.auto_start_x, cy - self.auto_start_y)
+            if dist >= AUTO_DISTANCE_M:
+                self.auto_active = False
+                self.publish_rpms([0.0, 0.0, 0.0, 0.0])
+                self.get_logger().info(f"Auto-drive DONE: {dist:.3f} m")
+                return
+            remaining = AUTO_DISTANCE_M - dist
+            scale = min(1.0, max(0.0, remaining / AUTO_DECEL_M)) if AUTO_DECEL_M > 0 else 1.0
+            rpm_cmd = AUTO_MIN_RPM + (AUTO_SPEED_RPM - AUTO_MIN_RPM) * scale
+            speed = rpm_cmd / MAX_RPM
+            yaw_err = wrap180(self.auto_start_yaw - cyaw)
+            auto_wz = max(-YAW_HOLD_MAX, min(YAW_HOLD_MAX, YAW_HOLD_KP * yaw_err))
+            self.publish_rpms(omni_ik(0.0, speed, auto_wz))
+            return
+
+        # Hold BNO055 heading when translating without manual rotation
+        if abs(wz) > 0.001 or (abs(vx) <= 0.001 and abs(vy) <= 0.001):
+            self.locked_yaw = None
+        else:
+            with self.lock:
+                bno_fresh = self.bno_ok and self.last_state_t > 0.0 and (now - self.last_state_t) < 0.6
+                cur_yaw = self.bno_yaw
+            if bno_fresh:
+                if self.locked_yaw is None:
+                    self.locked_yaw = cur_yaw
+                yaw_err = wrap180(self.locked_yaw - cur_yaw)
+                wz = max(-YAW_HOLD_MAX, min(YAW_HOLD_MAX, YAW_HOLD_KP * yaw_err))
+
         self.publish_rpms(omni_ik(vx, vy, wz))
 
 
@@ -223,7 +333,7 @@ def main():
             link_ok = (time.monotonic() - node.last_state_t) < 0.6 if node.last_state_t else False
 
         trail_line.set_data(tx if tx else [x], ty if ty else [y])
-        bot.set_xy(robot_triangle(x, y, byaw, ROBOT_SIZE_M))
+        bot.set_xy(robot_triangle(x, y, wrap180(byaw + GRAPH_YAW_OFFSET_DEG), ROBOT_SIZE_M))
 
         # Auto-expand around robot & path
         all_x = (tx or [0.0]) + [x, 0.0]
